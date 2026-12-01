@@ -24,6 +24,11 @@
 #include "config.h"
 #include "adpcm.h"
 #include "opus.h"
+#if BLE_STATUS_ENABLED
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#endif
 
 // a note of a sound: start Hz, end Hz, ms, loudness, decay ms (0 = none), 2nd harmonic (declared here: the Arduino prototypes need it early)
 struct Note { float f0, f1; uint16_t ms; float amp, tau, h2; };
@@ -34,6 +39,7 @@ WiFiClient client;
 String ssid, pass, host, token;
 uint16_t port = 8800;
 volatile bool streaming = false;
+uint8_t unheardCount = 0;                  // recordings the server says are waiting (also shown over BLE)
 int32_t raw[256];
 StreamBufferHandle_t micBuf;                // 16-bit samples from the microphone task to the loop: 1 s of slack for a stalled network write
 
@@ -231,11 +237,14 @@ int ringPos = 0;
 bool ringFull = false;
 bool needPreroll = false;
 
-void pushRing(const int16_t *s, int n) {
-  for (int i = 0; i < n; i++) {
-    ring[ringPos] = s[i];
-    ringPos = (ringPos + 1) % PREROLL;
-    if (ringPos == 0) ringFull = true;
+void pushRing(const int16_t *s, int n) {      // block copies: at most two memcpy instead of a modulo per sample
+  while (n > 0) {
+    int part = min(n, PREROLL - ringPos);
+    memcpy(ring + ringPos, s, part * sizeof(int16_t));
+    s += part;
+    n -= part;
+    ringPos += part;
+    if (ringPos == PREROLL) { ringPos = 0; ringFull = true; }
   }
 }
 
@@ -320,7 +329,9 @@ void sendPreroll() {                       // oldest sample first
   int16_t *pcm = (int16_t *)(frame + 3);
   for (int i = 0; i < count; i += 256) {
     int n = min(256, count - i);
-    for (int k = 0; k < n; k++) pcm[k] = ring[(start + i + k) % PREROLL];
+    int pos = (start + i) % PREROLL, first = min(n, PREROLL - pos);   // the block may wrap around the end of the ring
+    memcpy(pcm, ring + pos, first * sizeof(int16_t));
+    if (first < n) memcpy(pcm + first, ring, (n - first) * sizeof(int16_t));
     sendAudioFrame(n);
   }
 }
@@ -461,8 +472,8 @@ bool connectWifi() {
   for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) { delay(500); Serial.print("."); handleSerial(); esp_task_wdt_reset(); }
   Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
-    WiFi.setSleep(false);                           // no modem sleep: otherwise the router holds our packets for seconds
-    esp_wifi_set_ps(WIFI_PS_NONE);
+    WiFi.setSleep(WIFI_MODEM_SLEEP);                // no modem sleep by default: otherwise the router holds our packets for seconds
+    esp_wifi_set_ps(WIFI_MODEM_SLEEP ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
     WiFi.setTxPower(WIFI_POWER_19_5dBm);             // the most the radio allows: helps the board's packets reach a far router
     Serial.printf("Wi-Fi up, IP %s, RSSI %d dBm, TX power %d (x0.25 dBm)\n", WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.getTxPower());
   }
@@ -751,7 +762,7 @@ void handleIncoming() {
       debugToServer("start command arrived %lu ms after the press", millis() - pressMs);
     }
     else if (c == 'S') { streaming = false; setRecordingLeds(false); }
-    else if (c == 'U') { uint8_t n = 0; if (client.readBytes(&n, 1) == 1) digitalWrite(PIN_LED_NEW, n > 0); }
+    else if (c == 'U') { uint8_t n = 0; if (client.readBytes(&n, 1) == 1) { unheardCount = n; digitalWrite(PIN_LED_NEW, n > 0); } }
     else if (c == 'B') { uint8_t b[2]; if (client.readBytes(b, 2) == 2) { if (!streaming) playSound(b[0], b[1] / 100.0f); sendEvent(6); } }   // new message: sound id, loudness %, acknowledged
     else if (c == 'K') { uint8_t b[2]; if (client.readBytes(b, 2) == 2 && !streaming && millis() - playEnded > 5000) playSound(b[0], b[1] / 100.0f); }   // preview or repeat: no acknowledgement; reminders queued up during a playback are dropped
     else if (c == 'W') { uint8_t b = 0; if (client.readBytes(&b, 1) == 1) { prefs.begin("mic", false); if (prefs.getUChar("boot", 1) != b) prefs.putUChar("boot", b); prefs.end(); } }   // start-up sound choice: 0 = none, 1..4
@@ -765,9 +776,69 @@ void handleIncoming() {
   }
 }
 
+// ---- BLE status: a phone or laptop (the PWA in /pwa, Web Bluetooth) connects and sees what the board is doing ----
+// Status characteristic (read + notify), 12 bytes, little-endian:
+//   0: flags  bit0 Wi-Fi up, bit1 server connected, bit2 recording, bit3 playing, bit4 unheard recordings waiting
+//   1: Wi-Fi signal, dBm as int8 (0 when Wi-Fi is down)    2: number of unheard recordings
+//   3: reserved                                            4..7: free heap, bytes     8..11: uptime, seconds
+// Firmware characteristic (read): the build date as text.
+#if BLE_STATUS_ENABLED
+BLECharacteristic *bleStatus = nullptr;
+volatile bool bleConnected = false;
+
+class BleServerCb : public BLEServerCallbacks {
+  void onConnect(BLEServer *) override { bleConnected = true; }
+  void onDisconnect(BLEServer *) override { bleConnected = false; BLEDevice::startAdvertising(); }   // stay visible for the next phone
+};
+
+void bleSetup() {
+  uint64_t mac = ESP.getEfuseMac();
+  char name[16];
+  snprintf(name, sizeof(name), "Ayu-%02X%02X", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));   // the last two bytes tell boxes apart
+  BLEDevice::init(name);
+  BLEServer *server = BLEDevice::createServer();
+  server->setCallbacks(new BleServerCb());
+  BLEService *svc = server->createService(BLE_SERVICE_UUID);
+  bleStatus = svc->createCharacteristic(BLE_STATUS_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  bleStatus->addDescriptor(new BLE2902());
+  BLECharacteristic *fw = svc->createCharacteristic(BLE_FIRMWARE_UUID, BLECharacteristic::PROPERTY_READ);
+  fw->setValue(__DATE__ " " __TIME__);
+  svc->start();
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(BLE_SERVICE_UUID);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  Serial.printf("BLE status on, name %s\n", name);
+}
+
+// Called from loop(): every 2 s while somebody is connected, and at once when the picture changes
+void bleTick() {
+  if (!bleStatus || !bleConnected) return;
+  uint8_t s[12] = {0};
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  s[0] = (wifi ? 1 : 0) | (client.connected() ? 2 : 0) | (streaming ? 4 : 0) | ((playBusy || playGate) ? 8 : 0) | (unheardCount > 0 ? 16 : 0);
+  s[1] = wifi ? (int8_t)WiFi.RSSI() : 0;
+  s[2] = unheardCount;
+  uint32_t heap = ESP.getFreeHeap(), up = millis() / 1000;
+  memcpy(s + 4, &heap, 4);
+  memcpy(s + 8, &up, 4);
+  static uint8_t last[12];
+  static uint32_t lastAt = 0;
+  bool changed = s[0] != last[0] || s[2] != last[2];     // flags or unheard count; signal jitter, heap and uptime alone do not count
+  if (!changed && millis() - lastAt < 2000) return;
+  memcpy(last, s, sizeof(s));
+  lastAt = millis();
+  bleStatus->setValue(s, sizeof(s));
+  bleStatus->notify();
+}
+#else
+void bleSetup() {}
+void bleTick() {}
+#endif
+
 void setup() {
   Serial.begin(115200);
-  setCpuFrequencyMhz(160);                          // enough for 16 kHz audio + Wi-Fi, noticeably less power than 240 MHz
+  setCpuFrequencyMhz(CPU_MHZ);                      // see config.h: enough for 16 kHz audio + Wi-Fi, much less power than 240 MHz
   pinMode(PIN_BTN_REC, INPUT_PULLUP);
   pinMode(PIN_BTN_PLAY, INPUT_PULLUP);
   pinMode(PIN_LED_REC, OUTPUT);
@@ -816,6 +887,7 @@ void setup() {
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   Serial.printf("mic_stream ready, network '%s'\n", ssid.c_str());
   if (wantSetup) setupPortal();
+  bleSetup();
 }
 
 void loop() {
@@ -832,7 +904,8 @@ void loop() {
   if (lastIter > 5000 && gap > loopMaxGap) loopMaxGap = gap;
   if (lastIter > 5000 && gap > 300) debugToServer("main loop was stuck for %lu ms (RSSI -%lu dBm)", gap, (uint32_t)(-WiFi.RSSI()));
   handleSerial();
-  static uint32_t lastRssi = 0;                       // signal strength into the server log: helps to find a good place for the board
+  bleTick();
+  static uint32_t lastRssi = 0;                      // signal strength into the server log: helps to find a good place for the board
   if (client.connected() && millis() - lastRssi > 15000) {
     lastRssi = millis();
     debugToServer("Wi-Fi signal -%lu dBm (good: up to -65, poor: below -80)", (uint32_t)(-WiFi.RSSI()));
