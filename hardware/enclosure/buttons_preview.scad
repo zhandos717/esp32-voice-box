@@ -18,10 +18,10 @@ module arcade_button() {
             sphere(r = btn_dome_d / 2, $fn = 48);
 }
 
-// LED: a small lens above the lid
-module led_lens() {
-    translate([led[0], led[1], H + lid_t])
-        color([1, 0.7, 0.1]) cylinder(d = led_d, h = 3, $fn = 24);
+// small "next record" button: a round cap above the lid
+module tact_cap() {
+    translate([btn2[0], btn2[1], H + lid_t])
+        color([0.2, 0.2, 0.2]) cylinder(d = 11.4, h = 3, $fn = 32);
 }
 
 // microphone board inside the holder, sound port facing the grille
@@ -31,5 +31,5 @@ module mic_board() {
 }
 
 arcade_button();
-led_lens();
+tact_cap();
 mic_board();
